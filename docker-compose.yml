@@ -1,0 +1,11 @@
+services:
+  bot:
+    build: .
+    container_name: telegram_booking_bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      BOT_DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data

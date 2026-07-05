@@ -4,8 +4,11 @@ import logging
 import calendar
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
-import pytz
 import asyncio
+import uuid
+import threading
+from pathlib import Path
+from zoneinfo import ZoneInfo
 from telegram.error import BadRequest
 
 from telegram import (
@@ -24,8 +27,7 @@ from telegram.ext import (
     MessageHandler,
     filters,
     ContextTypes,
-    ConversationHandler,
-    JobQueue
+    ConversationHandler
 )
 from dotenv import load_dotenv
 import json
@@ -35,7 +37,12 @@ from enum import Enum
 # Загрузка переменных окружения
 load_dotenv()
 TOKEN = os.getenv('TELEGRAM_BOT_TOKEN')
-ADMIN_ID = int(os.getenv('ADMIN_ID', 0))
+ADMIN_ID_RAW = os.getenv('ADMIN_ID')
+ADMIN_ID = int(ADMIN_ID_RAW) if ADMIN_ID_RAW and ADMIN_ID_RAW.isdigit() else 0
+BOT_TIMEZONE = ZoneInfo(os.getenv('BOT_TIMEZONE', 'Europe/Moscow'))
+DATA_DIR = Path(os.getenv('BOT_DATA_DIR', '.'))
+SALON_ADDRESS = os.getenv('SALON_ADDRESS', 'адрес уточните у мастера')
+SALON_PHONE = os.getenv('SALON_PHONE', 'телефон уточните у мастера')
 
 # Настройка логирования
 logging.basicConfig(
@@ -43,6 +50,20 @@ logging.basicConfig(
     level=logging.INFO
 )
 logger = logging.getLogger(__name__)
+
+
+def validate_config():
+    """Проверка обязательных настроек до запуска бота."""
+    missing = []
+    if not TOKEN:
+        missing.append('TELEGRAM_BOT_TOKEN')
+    if not ADMIN_ID_RAW:
+        missing.append('ADMIN_ID')
+    elif ADMIN_ID == 0:
+        raise ValueError("ADMIN_ID должен быть числовым Telegram ID")
+
+    if missing:
+        raise ValueError(f"Не заданы обязательные переменные окружения: {', '.join(missing)}")
 
 
 # Константы для состояний
@@ -80,7 +101,9 @@ class Appointment:
     time: str  # HH:MM
     status: str  # 'active', 'cancelled', 'completed'
     created_at: str
-    confirmed_tomorrow: bool = False
+    confirmed_tomorrow: bool = False  # legacy: запрос подтверждения был отправлен
+    confirmation_requested_at: Optional[str] = None
+    client_confirmed_at: Optional[str] = None
     duration: int = 60  # длительность в минутах
 
 
@@ -96,62 +119,90 @@ class ScheduleSettings:
 
 class Database:
     def __init__(self):
-        self.appointments_file = 'appointments.json'
-        self.settings_file = 'settings.json'
-        self.services_file = 'services.json'
-        self.service_durations_file = 'service_durations.json'
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self.appointments_file = DATA_DIR / 'appointments.json'
+        self.settings_file = DATA_DIR / 'settings.json'
+        self.services_file = DATA_DIR / 'services.json'
+        self.service_durations_file = DATA_DIR / 'service_durations.json'
         self.load_data()
         # Автоматически завершаем прошедшие записи при загрузке
         self.auto_complete_past_appointments()
 
     def load_data(self):
-        # Загрузка записей
-        try:
-            with open(self.appointments_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                self.appointments = [Appointment(**item) for item in data]
-        except:
-            self.appointments = []
+        with self._lock:
+            # Загрузка записей
+            try:
+                with open(self.appointments_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    self.appointments = [Appointment(**item) for item in data]
+            except FileNotFoundError:
+                self.appointments = []
+            except (json.JSONDecodeError, TypeError) as e:
+                logger.error(f"Не удалось загрузить записи из {self.appointments_file}: {e}")
+                self.appointments = []
 
-        # Загрузка настроек
-        try:
-            with open(self.settings_file, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                self.settings = ScheduleSettings(**data)
-        except:
-            # Настройки по умолчанию
-            self.settings = ScheduleSettings(
-                work_days=[0, 1, 2, 3, 4, 5],  # пн-сб
-                work_start="09:00",
-                work_end="19:00",
-                slot_duration=60,
-                day_offs=[],
-                busy_times={}
-            )
+            # Загрузка настроек
+            try:
+                with open(self.settings_file, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+                    self.settings = ScheduleSettings(**data)
+            except FileNotFoundError:
+                # Настройки по умолчанию
+                self.settings = ScheduleSettings(
+                    work_days=[0, 1, 2, 3, 4, 5],  # пн-сб
+                    work_start="09:00",
+                    work_end="19:00",
+                    slot_duration=60,
+                    day_offs=[],
+                    busy_times={}
+                )
+            except (json.JSONDecodeError, TypeError) as e:
+                logger.error(f"Не удалось загрузить настройки из {self.settings_file}: {e}")
+                self.settings = ScheduleSettings(
+                    work_days=[0, 1, 2, 3, 4, 5],
+                    work_start="09:00",
+                    work_end="19:00",
+                    slot_duration=60,
+                    day_offs=[],
+                    busy_times={}
+                )
 
-        # Загрузка услуг
-        try:
-            with open(self.services_file, 'r', encoding='utf-8') as f:
-                self.services = json.load(f)
-        except:
-            # Услуги по умолчанию
-            self.services = ["Маникюр", "Педикюр", "Наращивание", "Дизайн", "Комплекс"]
-            self.save_services()
+            # Загрузка услуг
+            try:
+                with open(self.services_file, 'r', encoding='utf-8') as f:
+                    self.services = json.load(f)
+            except FileNotFoundError:
+                # Услуги по умолчанию
+                self.services = ["Маникюр", "Педикюр", "Наращивание", "Дизайн", "Комплекс"]
+                self.save_services()
+            except json.JSONDecodeError as e:
+                logger.error(f"Не удалось загрузить услуги из {self.services_file}: {e}")
+                self.services = ["Маникюр", "Педикюр", "Наращивание", "Дизайн", "Комплекс"]
 
-        # Загрузка длительностей услуг
-        try:
-            with open(self.service_durations_file, 'r', encoding='utf-8') as f:
-                self.service_durations = json.load(f)
-        except:
-            # Длительности по умолчанию (в минутах)
-            self.service_durations = {
-                "Маникюр": 60,
-                "Педикюр": 90,
-                "Наращивание": 120,
-                "Дизайн": 30,
-                "Комплекс": 180
-            }
-            self.save_service_durations()
+            # Загрузка длительностей услуг
+            try:
+                with open(self.service_durations_file, 'r', encoding='utf-8') as f:
+                    self.service_durations = json.load(f)
+            except FileNotFoundError:
+                # Длительности по умолчанию (в минутах)
+                self.service_durations = {
+                    "Маникюр": 60,
+                    "Педикюр": 90,
+                    "Наращивание": 120,
+                    "Дизайн": 30,
+                    "Комплекс": 180
+                }
+                self.save_service_durations()
+            except json.JSONDecodeError as e:
+                logger.error(f"Не удалось загрузить длительности услуг из {self.service_durations_file}: {e}")
+                self.service_durations = {
+                    "Маникюр": 60,
+                    "Педикюр": 90,
+                    "Наращивание": 120,
+                    "Дизайн": 30,
+                    "Комплекс": 180
+                }
 
     def auto_complete_past_appointments(self):
         """Автоматическое завершение записей, время которых уже прошло"""
@@ -194,22 +245,30 @@ class Database:
             logger.info(f"Автоматически завершено {len(completed_today)} записей")
 
     def save_services(self):
-        with open(self.services_file, 'w', encoding='utf-8') as f:
-            json.dump(self.services, f, ensure_ascii=False, indent=2)
+        with self._lock:
+            self._atomic_write_json(self.services_file, self.services)
 
     def save_service_durations(self):
-        with open(self.service_durations_file, 'w', encoding='utf-8') as f:
-            json.dump(self.service_durations, f, ensure_ascii=False, indent=2)
+        with self._lock:
+            self._atomic_write_json(self.service_durations_file, self.service_durations)
 
     def save_appointments(self):
-        # Перед сохранением проверяем и завершаем прошедшие записи
-        self.auto_complete_past_appointments()
-        with open(self.appointments_file, 'w', encoding='utf-8') as f:
-            json.dump([asdict(a) for a in self.appointments], f, ensure_ascii=False, indent=2)
+        with self._lock:
+            # Перед сохранением проверяем и завершаем прошедшие записи
+            self.auto_complete_past_appointments()
+            self._atomic_write_json(self.appointments_file, [asdict(a) for a in self.appointments])
 
     def save_settings(self):
-        with open(self.settings_file, 'w', encoding='utf-8') as f:
-            json.dump(asdict(self.settings), f, ensure_ascii=False, indent=2)
+        with self._lock:
+            self._atomic_write_json(self.settings_file, asdict(self.settings))
+
+    @staticmethod
+    def _atomic_write_json(path: Path, data):
+        temp_path = path.with_suffix(path.suffix + '.tmp')
+        with open(temp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.write('\n')
+        os.replace(temp_path, path)
 
 
 db = Database()
@@ -1081,7 +1140,8 @@ async def confirm_booking(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return States.MAIN_MENU
 
     # Создаем запись
-    appointment_id = f"APPT{datetime.now().strftime('%Y%m%d%H%M%S')}"
+    current_time = datetime.now(BOT_TIMEZONE)
+    appointment_id = f"APPT{current_time.strftime('%Y%m%d%H%M%S')}_{uuid.uuid4().hex[:8].upper()}"
     appointment = Appointment(
         id=appointment_id,
         user_id=user_id,
@@ -1091,7 +1151,7 @@ async def confirm_booking(update: Update, context: ContextTypes.DEFAULT_TYPE):
         date=date,
         time=time,
         status='active',
-        created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        created_at=current_time.strftime("%Y-%m-%d %H:%M:%S"),
         duration=service_duration  # Сохраняем длительность
     )
 
@@ -1126,7 +1186,7 @@ async def confirm_booking(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"📞 **Телефон:** `{phone}`\n"
         f"💅 **Услуга:** {service}\n"
         f"🆔 **ID записи:** `{appointment_id}`\n\n"
-        f"⏱ **Запись создана:** {datetime.now().strftime('%H:%M:%S')}"
+        f"⏱ **Запись создана:** {current_time.strftime('%H:%M:%S')}"
     )
 
     # Отправляем уведомление через контекст, если он доступен
@@ -1137,8 +1197,8 @@ async def confirm_booking(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             if update.application:
                 await send_immediate_notification(update.application, notification_message)
-        except:
-            pass
+        except Exception as e:
+            logger.error(f"Не удалось отправить уведомление мастеру о новой записи: {e}")
 
     # Очищаем user_data
     context.user_data.clear()
@@ -1201,7 +1261,7 @@ async def complete_selected_appointment(update: Update, context: ContextTypes.DE
     if query.from_user.id != ADMIN_ID:
         return await main_menu(update, context)
 
-    appointment_id = query.data.split('_')[1]
+    appointment_id = query.data.removeprefix('complete_')
 
     # Находим и завершаем запись
     for app in db.appointments:
@@ -1352,7 +1412,7 @@ async def cancel_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
 
-    appointment_id = query.data.split('_')[1]
+    appointment_id = query.data.removeprefix('cancel_')
     user_id = query.from_user.id
 
     # Находим запись для отмены
@@ -1401,7 +1461,7 @@ async def cancel_selected(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_notification_to_master(context, notification_message)
     else:
         await query.edit_message_text(
-            "❌ Не удалось найти запись для отменя.",
+            "❌ Не удалось найти запись для отмены.",
             reply_markup=get_main_menu_keyboard(user_id == ADMIN_ID)
         )
 
@@ -1456,7 +1516,7 @@ async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 app_date = datetime.strptime(app.date, "%Y-%m-%d")
                 if app_date >= week_ago:
                     recent_completed.append(app)
-            except:
+            except ValueError:
                 continue
 
     # Статистика по услугам
@@ -2672,7 +2732,8 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
     """Автоматическое напоминание и подтверждение записи за сутки до назначенной даты"""
     try:
         # Получаем завтрашнюю дату
-        tomorrow = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+        now = datetime.now(BOT_TIMEZONE)
+        tomorrow = (now + timedelta(days=1)).strftime("%Y-%m-%d")
         tomorrow_display = datetime.strptime(tomorrow, "%Y-%m-%d").strftime("%d.%m.%Y")
 
         logger.info(f"🔔 Начинаю отправку напоминаний с подтверждением на завтра ({tomorrow_display})")
@@ -2680,7 +2741,12 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
         # Находим все активные записи на завтра, которые еще не подтверждены
         tomorrow_appointments = [
             a for a in db.appointments
-            if a.date == tomorrow and a.status == 'active' and not a.confirmed_tomorrow
+            if (
+                a.date == tomorrow
+                and a.status == 'active'
+                and not a.confirmation_requested_at
+                and not a.client_confirmed_at
+            )
         ]
 
         if not tomorrow_appointments:
@@ -2693,18 +2759,23 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
             ]
 
             if all_tomorrow_appointments:
+                confirmed_appointments = [
+                    a for a in all_tomorrow_appointments
+                    if a.client_confirmed_at
+                ]
                 report_message = (
                     f"📊 **ОТЧЕТ О ПОДТВЕРЖДЕНИЯХ**\n\n"
                     f"📅 **Дата:** {tomorrow_display}\n\n"
-                    f"✅ **Все записи уже подтверждены:** {len(all_tomorrow_appointments)}\n"
-                    f"⏱ **Проверка:** {datetime.now().strftime('%H:%M:%S')}"
+                    f"✅ **Подтверждено клиентами:** {len(confirmed_appointments)}\n"
+                    f"📨 **Запрос подтверждения уже отправлен:** {len(all_tomorrow_appointments) - len(confirmed_appointments)}\n"
+                    f"⏱ **Проверка:** {datetime.now(BOT_TIMEZONE).strftime('%H:%M:%S')}"
                 )
             else:
                 report_message = (
                     f"📊 **ОТЧЕТ О ПОДТВЕРЖДЕНИЯХ**\n\n"
                     f"📅 **Дата:** {tomorrow_display}\n\n"
                     f"📭 **Записей на завтра нет**\n"
-                    f"⏱ **Проверка:** {datetime.now().strftime('%H:%M:%S')}"
+                    f"⏱ **Проверка:** {datetime.now(BOT_TIMEZONE).strftime('%H:%M:%S')}"
                 )
 
             await send_notification_to_master(context, report_message)
@@ -2741,8 +2812,8 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
                     f"💅 **Услуга:** {appointment.service}\n"
                     f"⏱ **Длительность:** {duration_text}\n"
                     f"📱 **Ваш телефон:** `{appointment.phone}`\n\n"
-                    f"📍 **Адрес салона:** [укажите адрес]\n"
-                    f"📞 **Телефон салона:** [укажите телефон]\n\n"
+                    f"📍 **Адрес салона:** {SALON_ADDRESS}\n"
+                    f"📞 **Телефон салона:** {SALON_PHONE}\n\n"
                     f"⚠️ **Пожалуйста, подтвердите, что придете на запись:**\n\n"
                     f"✅ **Подтвердить** - я приду на запись\n"
                     f"❌ **Отменить** - я не смогу прийти\n"
@@ -2771,8 +2842,9 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
                     parse_mode=ParseMode.MARKDOWN
                 )
 
-                # Отмечаем, что запрос подтверждения отправлен
+                # Отмечаем только факт отправки запроса. Подтверждение ставится после нажатия клиентом кнопки.
                 appointment.confirmed_tomorrow = True
+                appointment.confirmation_requested_at = now.strftime("%Y-%m-%d %H:%M:%S")
                 confirmed_count += 1
 
                 logger.info(f"✅ Запрос подтверждения отправлен клиенту: {appointment.user_name} ({appointment.time})")
@@ -2819,7 +2891,7 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
         report_message = (
             f"📊 **ОТЧЕТ О ПОДТВЕРЖДЕНИЯХ НА ЗАВТРА**\n\n"
             f"📅 **Дата:** {tomorrow_display}\n"
-            f"⏱ **Время отправки:** {datetime.now().strftime('%H:%M:%S')}\n\n"
+            f"⏱ **Время отправки:** {datetime.now(BOT_TIMEZONE).strftime('%H:%M:%S')}\n\n"
             f"📈 **Статистика отправки:**\n"
             f"✅ **Запросы отправлены:** {confirmed_count}\n"
             f"❌ **Не удалось отправить:** {failed_count}\n"
@@ -2830,7 +2902,7 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
         if confirmed_count > 0:
             report_message += "👤 **Клиенты, получившие запрос подтверждения:**\n"
             for appointment in tomorrow_appointments:
-                if appointment.confirmed_tomorrow:
+                if appointment.confirmation_requested_at:
                     duration = appointment.duration if hasattr(appointment, 'duration') else db.service_durations.get(
                         appointment.service, db.settings.slot_duration)
                     hours = duration // 60
@@ -2874,14 +2946,14 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
         # Запускаем задачу для проверки неподтвержденных записей через 4 часа
         if confirmed_count > 0:
             # Рассчитываем время через 4 часа
-            check_time = datetime.now() + timedelta(hours=4)
+            check_time = datetime.now(BOT_TIMEZONE) + timedelta(hours=4)
 
             # Запланируем проверку через 4 часа
             context.job_queue.run_once(
                 check_unconfirmed_appointments,
                 when=check_time,
                 data={'date': tomorrow,
-                      'appointment_ids': [a.id for a in tomorrow_appointments if a.confirmed_tomorrow]},
+                      'appointment_ids': [a.id for a in tomorrow_appointments if a.confirmation_requested_at]},
                 name=f"check_unconfirmed_{tomorrow}"
             )
 
@@ -2889,13 +2961,13 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
 
         # Сохраняем детальный лог
         log_message = (
-            f"Запросы подтверждения отправлены {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
+            f"Запросы подтверждения отправлены {datetime.now(BOT_TIMEZONE).strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"Дата: {tomorrow_display}\n"
             f"Отправлено: {confirmed_count}\n"
             f"Ошибки: {failed_count}\n"
         )
 
-        with open('confirmation_log.txt', 'a', encoding='utf-8') as f:
+        with open(DATA_DIR / 'confirmation_log.txt', 'a', encoding='utf-8') as f:
             f.write(log_message + "\n" + "=" * 50 + "\n")
 
     except Exception as e:
@@ -2904,7 +2976,7 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
         # Отправляем ошибку мастеру
         error_message = (
             f"🔥 **КРИТИЧЕСКАЯ ОШИБКА ПРИ ОТПРАВКЕ ПОДТВЕРЖДЕНИЙ**\n\n"
-            f"⏱ **Время:** {datetime.now().strftime('%H:%M:%S')}\n"
+            f"⏱ **Время:** {datetime.now(BOT_TIMEZONE).strftime('%H:%M:%S')}\n"
             f"📅 **Дата подтверждений:** {tomorrow if 'tomorrow' in locals() else 'неизвестно'}\n\n"
             f"❌ **Ошибка:** {str(e)[:200]}\n\n"
             f"⚠️ **Требуется ручная проверка!**"
@@ -2912,8 +2984,8 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
 
         try:
             await send_notification_to_master(context, error_message)
-        except:
-            logger.error("Не удалось отправить сообщение об ошибке мастеру")
+        except Exception as notify_error:
+            logger.error(f"Не удалось отправить сообщение об ошибке мастеру: {notify_error}")
 
 
 # ФУНКЦИЯ ДЛЯ ПРОВЕРКИ НЕПОДТВЕРЖДЕННЫХ ЗАПИСЕЙ
@@ -2935,7 +3007,11 @@ async def check_unconfirmed_appointments(context: ContextTypes.DEFAULT_TYPE):
         unconfirmed_appointments = []
         for app_id in appointment_ids:
             for appointment in db.appointments:
-                if appointment.id == app_id and appointment.status == 'active':
+                if (
+                    appointment.id == app_id
+                    and appointment.status == 'active'
+                    and not appointment.client_confirmed_at
+                ):
                     unconfirmed_appointments.append(appointment)
                     break
 
@@ -2973,7 +3049,7 @@ async def check_unconfirmed_appointments(context: ContextTypes.DEFAULT_TYPE):
                 logger.error(f"Не удалось отправить напоминание клиенту {appointment.user_name}: {e}")
 
         # Запланируем финальную проверку через 1 час
-        final_check_time = datetime.now() + timedelta(hours=1)
+        final_check_time = datetime.now(BOT_TIMEZONE) + timedelta(hours=1)
         context.job_queue.run_once(
             cancel_unconfirmed_appointments,
             when=final_check_time,
@@ -2985,7 +3061,7 @@ async def check_unconfirmed_appointments(context: ContextTypes.DEFAULT_TYPE):
         report_message = (
             f"📊 **ПРОВЕРКА НЕПОДТВЕРЖДЕННЫХ ЗАПИСЕЙ**\n\n"
             f"📅 **Дата:** {date_display}\n"
-            f"⏱ **Время проверки:** {datetime.now().strftime('%H:%M:%S')}\n\n"
+            f"⏱ **Время проверки:** {datetime.now(BOT_TIMEZONE).strftime('%H:%M:%S')}\n\n"
             f"📋 **Неподтвержденных записей:** {len(unconfirmed_appointments)}\n"
             f"📨 **Напоминаний отправлено:** {reminded_count}\n\n"
             f"⚠️ **Через 1 час неподтвержденные записи будут отменены**\n"
@@ -3019,7 +3095,11 @@ async def cancel_unconfirmed_appointments(context: ContextTypes.DEFAULT_TYPE):
 
         for app_id in appointment_ids:
             for appointment in db.appointments:
-                if appointment.id == app_id and appointment.status == 'active':
+                if (
+                    appointment.id == app_id
+                    and appointment.status == 'active'
+                    and not appointment.client_confirmed_at
+                ):
                     # Отменяем запись
                     appointment.status = 'cancelled'
                     cancelled_count += 1
@@ -3039,7 +3119,7 @@ async def cancel_unconfirmed_appointments(context: ContextTypes.DEFAULT_TYPE):
         report_message = (
             f"📊 **АВТОМАТИЧЕСКАЯ ОТМЕНА ЗАПИСЕЙ**\n\n"
             f"📅 **Дата:** {date_display}\n"
-            f"⏱ **Время отмены:** {datetime.now().strftime('%H:%M:%S')}\n\n"
+            f"⏱ **Время отмены:** {datetime.now(BOT_TIMEZONE).strftime('%H:%M:%S')}\n\n"
             f"❌ **Отменено записей:** {cancelled_count}\n\n"
         )
 
@@ -3061,6 +3141,31 @@ async def cancel_unconfirmed_appointments(context: ContextTypes.DEFAULT_TYPE):
 
 
 # ОБРАБОТЧИКИ ДЛЯ КНОПОК ПОДТВЕРЖДЕНИЯ
+def find_active_appointment(appointment_id: str) -> Optional[Appointment]:
+    """Поиск активной записи по ID."""
+    for appointment in db.appointments:
+        if appointment.id == appointment_id and appointment.status == 'active':
+            return appointment
+    return None
+
+
+async def ensure_appointment_owner(query: CallbackQuery, appointment: Appointment) -> bool:
+    """Проверка, что кнопку нажал владелец записи."""
+    if query.from_user.id == appointment.user_id:
+        return True
+
+    logger.warning(
+        "Пользователь %s попытался управлять чужой записью %s",
+        query.from_user.id,
+        appointment.id
+    )
+    await query.edit_message_text(
+        "❌ У вас нет доступа к этой записи.",
+        parse_mode=ParseMode.MARKDOWN
+    )
+    return False
+
+
 async def handle_confirmation_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработчик кнопки подтверждения записи"""
     query = update.callback_query
@@ -3069,24 +3174,20 @@ async def handle_confirmation_button(update: Update, context: ContextTypes.DEFAU
     # Извлекаем ID записи и действие
     data = query.data
     if data.startswith('confirm_appointment_'):
-        appointment_id = data.split('_')[2]
-        return await confirm_appointment_handler(query, appointment_id)
+        appointment_id = data.removeprefix('confirm_appointment_')
+        return await confirm_appointment_handler(query, context, appointment_id)
     elif data.startswith('cancel_appointment_'):
-        appointment_id = data.split('_')[2]
-        return await cancel_via_confirmation_handler(query, appointment_id)
+        appointment_id = data.removeprefix('cancel_appointment_')
+        return await cancel_via_confirmation_handler(query, context, appointment_id)
     elif data.startswith('reschedule_appointment_'):
-        appointment_id = data.split('_')[2]
-        return await reschedule_appointment_handler(query, appointment_id)
+        appointment_id = data.removeprefix('reschedule_appointment_')
+        return await reschedule_appointment_handler(query, context, appointment_id)
 
 
-async def confirm_appointment_handler(query: CallbackQuery, appointment_id: str):
+async def confirm_appointment_handler(query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE, appointment_id: str):
     """Обработчик подтверждения записи клиентом"""
     # Находим запись
-    appointment = None
-    for app in db.appointments:
-        if app.id == appointment_id and app.status == 'active':
-            appointment = app
-            break
+    appointment = find_active_appointment(appointment_id)
 
     if not appointment:
         await query.edit_message_text(
@@ -3094,6 +3195,11 @@ async def confirm_appointment_handler(query: CallbackQuery, appointment_id: str)
             parse_mode=ParseMode.MARKDOWN
         )
         return
+    if not await ensure_appointment_owner(query, appointment):
+        return
+
+    appointment.client_confirmed_at = datetime.now(BOT_TIMEZONE).strftime("%Y-%m-%d %H:%M:%S")
+    db.save_appointments()
 
     # Получаем длительность услуги
     duration = appointment.duration if hasattr(appointment, 'duration') else db.service_durations.get(
@@ -3113,8 +3219,8 @@ async def confirm_appointment_handler(query: CallbackQuery, appointment_id: str)
         f"🕐 **Время:** {appointment.time}\n"
         f"💅 **Услуга:** {appointment.service}\n"
         f"⏱ **Длительность:** {duration_text}\n\n"
-        f"📍 **Адрес:** [укажите адрес]\n"
-        f"📞 **Телефон салона:** [укажите телефон]\n\n"
+        f"📍 **Адрес:** {SALON_ADDRESS}\n"
+        f"📞 **Телефон салона:** {SALON_PHONE}\n\n"
         f"⚠️ **Напоминание:**\n"
         f"• Пожалуйста, приходите за 5-10 минут до назначенного времени\n"
         f"• При опоздании более 15 минут запись может быть аннулирована\n\n"
@@ -3134,25 +3240,23 @@ async def confirm_appointment_handler(query: CallbackQuery, appointment_id: str)
         f"✅ **Запись подтверждена клиентом**"
     )
 
-    await send_notification_to_master(query, notification_message)
+    await send_notification_to_master(context, notification_message)
 
     logger.info(f"Клиент {appointment.user_name} подтвердил запись {appointment_id}")
 
 
-async def cancel_via_confirmation_handler(query: CallbackQuery, appointment_id: str):
+async def cancel_via_confirmation_handler(query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE, appointment_id: str):
     """Обработчик отмены записи через подтверждение"""
     # Находим запись
-    appointment = None
-    for app in db.appointments:
-        if app.id == appointment_id and app.status == 'active':
-            appointment = app
-            break
+    appointment = find_active_appointment(appointment_id)
 
     if not appointment:
         await query.edit_message_text(
             "❌ Запись не найдена или уже отменена.",
             parse_mode=ParseMode.MARKDOWN
         )
+        return
+    if not await ensure_appointment_owner(query, appointment):
         return
 
     # Отменяем запись
@@ -3191,25 +3295,23 @@ async def cancel_via_confirmation_handler(query: CallbackQuery, appointment_id: 
         f"❌ **Запись отменена клиентом через подтверждение**"
     )
 
-    await send_notification_to_master(query, notification_message)
+    await send_notification_to_master(context, notification_message)
 
     logger.info(f"Клиент {appointment.user_name} отменил запись {appointment_id} через подтверждение")
 
 
-async def reschedule_appointment_handler(query: CallbackQuery, appointment_id: str):
+async def reschedule_appointment_handler(query: CallbackQuery, context: ContextTypes.DEFAULT_TYPE, appointment_id: str):
     """Обработчик переноса записи"""
     # Находим запись
-    appointment = None
-    for app in db.appointments:
-        if app.id == appointment_id and app.status == 'active':
-            appointment = app
-            break
+    appointment = find_active_appointment(appointment_id)
 
     if not appointment:
         await query.edit_message_text(
             "❌ Запись не найдена или уже отменена.",
             parse_mode=ParseMode.MARKDOWN
         )
+        return
+    if not await ensure_appointment_owner(query, appointment):
         return
 
     date_display = datetime.strptime(appointment.date, "%Y-%m-%d").strftime("%d.%m.%Y")
@@ -3230,7 +3332,7 @@ async def reschedule_appointment_handler(query: CallbackQuery, appointment_id: s
         f"Для переноса записи:\n"
         f"1. Сначала отмените текущую запись через меню '❌ Отменить запись'\n"
         f"2. Затем создайте новую запись через меню '📅 Записаться на прием'\n\n"
-        f"Или свяжитесь с нами по телефону: [укажите телефон]",
+        f"Или свяжитесь с нами по телефону: {SALON_PHONE}",
         parse_mode=ParseMode.MARKDOWN
     )
 
@@ -3247,7 +3349,7 @@ async def reschedule_appointment_handler(query: CallbackQuery, appointment_id: s
         f"Свяжитесь с клиентом для уточнения деталей"
     )
 
-    await send_notification_to_master(query, notification_message)
+    await send_notification_to_master(context, notification_message)
 
     logger.info(f"Клиент {appointment.user_name} хочет перенести запись {appointment_id}")
 
@@ -3275,7 +3377,7 @@ async def manage_day_offs_menu(update: Update, context: ContextTypes.DEFAULT_TYP
                 date_obj = datetime.strptime(date_str, "%Y-%m-%d")
                 date_display = date_obj.strftime("%d.%m.%Y")
                 day_offs_text += f"❌ {date_display}\n"
-            except:
+            except ValueError:
                 day_offs_text += f"❌ {date_str}\n"
 
     day_offs_text += f"\n📊 **Итого:** {len(settings.day_offs)} выходных дней"
@@ -3546,7 +3648,7 @@ async def remove_day_off_start(update: Update, context: ContextTypes.DEFAULT_TYP
         try:
             date_obj = datetime.strptime(date_str, "%Y-%m-%d")
             date_display = date_obj.strftime("%d.%m.%Y")
-        except:
+        except ValueError:
             date_display = date_str
 
         day_offs_text += f"❌ {date_display}\n"
@@ -3560,7 +3662,7 @@ async def remove_day_off_start(update: Update, context: ContextTypes.DEFAULT_TYP
         try:
             date_obj = datetime.strptime(date_str, "%Y-%m-%d")
             date_display = date_obj.strftime("%d.%m.%Y")
-        except:
+        except ValueError:
             date_display = date_str
 
         keyboard.append([
@@ -3794,14 +3896,14 @@ async def handle_custom_duration_input_service(update: Update, context: ContextT
 # Главная функция
 def main():
     """Запуск бота"""
-    # Создаем файлы если их нет
-    if not os.path.exists('services.json'):
-        with open('services.json', 'w', encoding='utf-8') as f:
-            json.dump(db.services, f, ensure_ascii=False, indent=2)
+    validate_config()
 
-    if not os.path.exists('service_durations.json'):
-        with open('service_durations.json', 'w', encoding='utf-8') as f:
-            json.dump(db.service_durations, f, ensure_ascii=False, indent=2)
+    # Создаем файлы если их нет
+    if not db.services_file.exists():
+        db.save_services()
+
+    if not db.service_durations_file.exists():
+        db.save_service_durations()
 
     application = Application.builder().token(TOKEN).build()
 
@@ -3820,7 +3922,7 @@ def main():
         # Подтверждение записей в 18:00
         job_queue.run_daily(
             send_confirmation_reminder_to_clients,
-            time=datetime.strptime("18:00", "%H:%M").time(),
+            time=datetime.strptime("18:00", "%H:%M").time().replace(tzinfo=BOT_TIMEZONE),
             days=(0, 1, 2, 3, 4, 5, 6),
             name="daily_confirmations"
         )
@@ -3828,7 +3930,7 @@ def main():
         # Дополнительная проверка в 10:00
         job_queue.run_daily(
             send_confirmation_reminder_to_clients,
-            time=datetime.strptime("10:00", "%H:%M").time(),
+            time=datetime.strptime("10:00", "%H:%M").time().replace(tzinfo=BOT_TIMEZONE),
             days=(0, 1, 2, 3, 4, 5, 6),
             name="morning_confirmations"
         )
@@ -3870,10 +3972,7 @@ def main():
                 CallbackQueryHandler(choose_time, pattern='^choose_date_back$'),
                 CallbackQueryHandler(choose_time, pattern='^calendar_'),
                 CallbackQueryHandler(book_appointment, pattern='^book_appointment$'),
-                CallbackQueryHandler(choose_date, pattern='^today$'),
-                CallbackQueryHandler(choose_date, pattern='^prev_month_'),
-                CallbackQueryHandler(choose_date, pattern='^next_month_'),
-                CallbackQueryHandler(back_to_dates, pattern='^choose_date_back$')
+                CallbackQueryHandler(choose_date, pattern='^today$')
             ],
             States.ENTERING_NAME: [
                 MessageHandler(filters.TEXT & ~filters.COMMAND, enter_name)

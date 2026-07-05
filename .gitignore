@@ -207,6 +207,16 @@ cython_debug/
 # PyPI configuration file
 .pypirc
 
+# Local bot runtime data
+.DS_Store
+data/
+appointments.json
+confirmation_log.txt
+settings.json
+services.json
+service_durations.json
+*.tmp
+
 # Marimo
 marimo/_static/
 marimo/_lsp/

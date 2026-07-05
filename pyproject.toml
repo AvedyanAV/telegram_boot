@@ -8,9 +8,8 @@ authors = [
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "python-telegram-bot (>=22.5,<23.0)",
+    "python-telegram-bot[job-queue] (>=22.8,<23.0)",
     "python-dotenv (>=1.2.1,<2.0.0)",
-    "pytz (>=2025.2,<2026.0)"
 ]
 
 
