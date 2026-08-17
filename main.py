@@ -1,5 +1,6 @@
 import os
 import re
+import io
 import logging
 import calendar
 from datetime import datetime, timedelta
@@ -7,6 +8,7 @@ from typing import Dict, List, Optional, Tuple
 import asyncio
 import uuid
 import threading
+import tempfile
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from telegram.error import BadRequest
@@ -17,7 +19,8 @@ from telegram import (
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
     ReplyKeyboardRemove,
-    CallbackQuery
+    CallbackQuery,
+    InputFile,
 )
 from telegram.constants import ParseMode
 from telegram.ext import (
@@ -43,6 +46,15 @@ BOT_TIMEZONE = ZoneInfo(os.getenv('BOT_TIMEZONE', 'Europe/Moscow'))
 DATA_DIR = Path(os.getenv('BOT_DATA_DIR', '.'))
 SALON_ADDRESS = os.getenv('SALON_ADDRESS', 'адрес уточните у мастера')
 SALON_PHONE = os.getenv('SALON_PHONE', 'телефон уточните у мастера')
+TTS_ENABLED = os.getenv('TTS_ENABLED', 'true').strip().lower() in ('1', 'true', 'yes', 'on')
+TTS_VOICE = os.getenv('TTS_VOICE', 'ru-RU-SvetlanaNeural')
+TTS_MAX_CHARS = 3000
+
+_RU_MONTHS_GENITIVE = {
+    1: 'января', 2: 'февраля', 3: 'марта', 4: 'апреля',
+    5: 'мая', 6: 'июня', 7: 'июля', 8: 'августа',
+    9: 'сентября', 10: 'октября', 11: 'ноября', 12: 'декабря',
+}
 
 # Настройка логирования
 logging.basicConfig(
@@ -64,6 +76,83 @@ def validate_config():
 
     if missing:
         raise ValueError(f"Не заданы обязательные переменные окружения: {', '.join(missing)}")
+
+
+def spoken_date(date_str: str) -> str:
+    """Дата в форме, удобной для озвучки: «17 августа 2026 года»."""
+    date_obj = datetime.strptime(date_str, "%Y-%m-%d")
+    return f"{date_obj.day} {_RU_MONTHS_GENITIVE[date_obj.month]} {date_obj.year} года"
+
+
+def spoken_duration(minutes: int) -> str:
+    """Длительность услуги словами для TTS."""
+    hours = minutes // 60
+    mins = minutes % 60
+    parts = []
+    if hours == 1:
+        parts.append("1 час")
+    elif 2 <= hours <= 4:
+        parts.append(f"{hours} часа")
+    elif hours >= 5:
+        parts.append(f"{hours} часов")
+    if mins == 1:
+        parts.append("1 минуту")
+    elif 2 <= mins <= 4:
+        parts.append(f"{mins} минуты")
+    elif mins >= 5:
+        parts.append(f"{mins} минут")
+    return " ".join(parts) if parts else "0 минут"
+
+
+async def synthesize_speech(text: str) -> Optional[bytes]:
+    """Синтез русской речи через Microsoft Edge TTS. При ошибке возвращает None."""
+    cleaned = " ".join((text or "").split()).strip()
+    if not TTS_ENABLED or not cleaned:
+        return None
+    if len(cleaned) > TTS_MAX_CHARS:
+        cleaned = cleaned[:TTS_MAX_CHARS].rsplit(" ", 1)[0]
+
+    try:
+        import edge_tts
+
+        communicate = edge_tts.Communicate(cleaned, TTS_VOICE)
+        buffer = io.BytesIO()
+        async for chunk in communicate.stream():
+            if chunk["type"] == "audio":
+                buffer.write(chunk["data"])
+        audio = buffer.getvalue()
+        return audio or None
+    except Exception as e:
+        logger.error(f"Не удалось синтезировать речь: {e}")
+        return None
+
+
+async def send_voice_message(bot, chat_id: int, spoken_text: str) -> bool:
+    """Отправляет голосовое сообщение. Текст в чате не дублирует, только голос."""
+    audio = await synthesize_speech(spoken_text)
+    if not audio:
+        return False
+
+    tmp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as tmp:
+            tmp.write(audio)
+            tmp_path = tmp.name
+        with open(tmp_path, "rb") as audio_file:
+            await bot.send_voice(
+                chat_id=chat_id,
+                voice=InputFile(audio_file, filename="voice.mp3"),
+            )
+        return True
+    except Exception as e:
+        logger.error(f"Не удалось отправить голосовое сообщение: {e}")
+        return False
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 # Константы для состояний
@@ -1174,6 +1263,18 @@ async def confirm_booking(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"👤 Имя: {name}\n\n"
         f"За день до приема я напомню вам о визите!",
         reply_markup=get_main_menu_keyboard(user_id == ADMIN_ID)
+    )
+
+    await send_voice_message(
+        context.bot,
+        user_id,
+        (
+            f"Здравствуйте, {name}! Ваша запись успешно создана. "
+            f"{spoken_date(date)} в {time}, услуга {service}, "
+            f"длительность {spoken_duration(service_duration)}. "
+            f"Адрес салона: {SALON_ADDRESS}. "
+            f"За день до визита я напомню вам о записи. Ждём вас!"
+        ),
     )
 
     # Отправляем уведомление мастеру о новой записи
@@ -2834,6 +2935,19 @@ async def send_confirmation_reminder_to_clients(context: ContextTypes.DEFAULT_TY
                     ]
                 ]
 
+                await send_voice_message(
+                    context.bot,
+                    appointment.user_id,
+                    (
+                        f"Здравствуйте, {appointment.user_name}! "
+                        f"Напоминаем, что завтра, {spoken_date(appointment.date)}, "
+                        f"в {appointment.time} у вас запись на услугу {appointment.service}. "
+                        f"Длительность {spoken_duration(duration)}. "
+                        f"Адрес салона: {SALON_ADDRESS}. "
+                        f"Пожалуйста, подтвердите визит кнопками в сообщении."
+                    ),
+                )
+
                 # Отправляем сообщение с кнопками
                 await context.bot.send_message(
                     chat_id=appointment.user_id,
@@ -3036,6 +3150,19 @@ async def check_unconfirmed_appointments(context: ContextTypes.DEFAULT_TYPE):
                     f"Используйте кнопки в предыдущем сообщении для подтверждения."
                 )
 
+                await send_voice_message(
+                    context.bot,
+                    appointment.user_id,
+                    (
+                        f"Это последнее напоминание. "
+                        f"Вы ещё не подтвердили запись на завтра, "
+                        f"{spoken_date(appointment.date)}, в {appointment.time}, "
+                        f"услуга {appointment.service}. "
+                        f"Пожалуйста, подтвердите запись в течение часа, "
+                        f"иначе она будет отменена."
+                    ),
+                )
+
                 await context.bot.send_message(
                     chat_id=appointment.user_id,
                     text=reminder_message,
@@ -3226,6 +3353,18 @@ async def confirm_appointment_handler(query: CallbackQuery, context: ContextType
         f"• При опоздании более 15 минут запись может быть аннулирована\n\n"
         f"Ждем вас! ✨",
         parse_mode=ParseMode.MARKDOWN
+    )
+
+    await send_voice_message(
+        context.bot,
+        appointment.user_id,
+        (
+            f"Спасибо, {appointment.user_name}! Запись подтверждена. "
+            f"Ждём вас {spoken_date(appointment.date)} в {appointment.time}, "
+            f"услуга {appointment.service}. "
+            f"Пожалуйста, приходите за 5-10 минут до назначенного времени. "
+            f"Адрес салона: {SALON_ADDRESS}."
+        ),
     )
 
     # Отправляем уведомление мастеру
@@ -3893,6 +4032,35 @@ async def handle_custom_duration_input_service(update: Update, context: ContextT
         return States.SET_SERVICE_DURATION
 
 
+async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Озвучка произвольного текста командой /voice (только для администратора)."""
+    if not update.message:
+        return
+
+    if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("Команда /voice доступна только администратору.")
+        return
+
+    text = " ".join(context.args).strip() if context.args else ""
+    if not text and update.message.reply_to_message:
+        replied = update.message.reply_to_message
+        text = (replied.text or replied.caption or "").strip()
+
+    if not text:
+        await update.message.reply_text(
+            "Отправьте текст для озвучки:\n"
+            "/voice Здравствуйте, жду вас завтра в 12:00\n\n"
+            "Или ответьте командой /voice на сообщение с текстом."
+        )
+        return
+
+    sent = await send_voice_message(context.bot, update.effective_chat.id, text)
+    if not sent:
+        await update.message.reply_text(
+            "Не удалось озвучить текст. Проверьте TTS_ENABLED и доступ бота в интернет."
+        )
+
+
 # Главная функция
 def main():
     """Запуск бота"""
@@ -3934,6 +4102,8 @@ def main():
             days=(0, 1, 2, 3, 4, 5, 6),
             name="morning_confirmations"
         )
+
+    application.add_handler(CommandHandler('voice', voice_command), group=1)
 
     # Добавить обработчики кнопок
     application.add_handler(CallbackQueryHandler(
